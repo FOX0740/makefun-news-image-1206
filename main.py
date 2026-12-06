@@ -5,8 +5,8 @@ Draws a 1024x1024 PNG front page for Sunday 6 December 2026: one lead
 story plus five smaller stories, every story naming its source and the
 date 6 December 2026.
 
-Pure Python standard library at runtime. Text is drawn from a glyph atlas
-(fontdata.py, DejaVu glyphs rendered at 64 px em) scaled with a box filter;
+Pure Python standard library at runtime. Text is drawn from a hand-drawn 8x12 bitmap font (fontdata.py)
+scaled with nearest-neighbour blocks;
 the PNG is encoded by hand with zlib. No network, no randomness, no clock:
 two runs write byte-identical output.
 
@@ -14,15 +14,13 @@ Stories were verified against news reported on 6 December 2026
 (The Straits Times, Agence France-Presse, Associated Press, The Manila Times).
 """
 
-import base64
-import json
 import os
 import struct
 import sys
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import fontdata  # noqa: E402  (glyph atlas, generated from system DejaVu fonts)
+import fontdata  # noqa: E402  (hand-drawn bitmap font)
 
 W, H = 1024, 1024
 
@@ -133,102 +131,68 @@ class Canvas:
 
 
 # ---------------------------------------------------------------- fonts
-_ATLAS = None
-
-
-def _atlas():
-    global _ATLAS
-    if _ATLAS is None:
-        raw = zlib.decompress(base64.b85decode(fontdata.ATLAS_B85))
-        _ATLAS = json.loads(raw.decode("utf-8"))
-    return _ATLAS
+# Hand-drawn 8x12 bitmap font (fontdata.py): every glyph was drawn by
+# hand in that file, '#' per inked pixel. One em is 12 grid units and
+# row 9 is the baseline, so a size-S glyph is S px tall. Bold faces
+# draw each inked cell one unit wider, thickening strokes without a
+# second table. Scaling uses nearest-neighbour blocks, so the output
+# is deterministic at every size.
+EM = 12
+BASELINE_ROW = 9
 
 
 class Font:
-    def __init__(self, name):
-        a = _atlas()[name]
-        self.asc, self.desc = a["asc"], a["desc"]
-        self.glyphs = a["glyphs"]
-        self._scaled = {}
+    def __init__(self, bold=False):
+        self.bold = bold
+
+    def _adv(self, ch):
+        return fontdata.ADVANCE.get(ch, 7)
 
     def width(self, text, size):
-        f = size / 64.0
-        return sum(self.glyphs.get(ch, {"a": 30})["a"] * f
-                   for ch in text)
-
-    def _glyph(self, ch, size):
-        key = (ch, size)
-        hit = self._scaled.get(key)
-        if hit is not None:
-            return hit
-        g = self.glyphs.get(ch)
-        if g is None or g["w"] == 0:
-            out = (0, 0, b"", 0, 0)
-            self._scaled[key] = out
-            return out
-        f = size / 64.0
-        sw, sh = g["w"], g["h"]
-        dw = max(1, int(round(sw * f)))
-        dh = max(1, int(round(sh * f)))
-        src = zlib.decompress(base64.b85decode(g["d"]))
-        out = bytearray(dw * dh)
-        if f >= 1.0:
-            for dy in range(dh):
-                sy = min(sh - 1, int(dy / f))
-                for dx in range(dw):
-                    sx = min(sw - 1, int(dx / f))
-                    out[dy * dw + dx] = src[sy * sw + sx]
-        else:
-            for dy in range(dh):
-                y0 = int(dy / f)
-                y1 = max(y0 + 1, int((dy + 1) / f))
-                for dx in range(dw):
-                    x0 = int(dx / f)
-                    x1 = max(x0 + 1, int((dx + 1) / f))
-                    tot = 0
-                    for sy in range(y0, min(sh, y1)):
-                        base = sy * sw
-                        for sx in range(x0, min(sw, x1)):
-                            tot += src[base + sx]
-                    out[dy * dw + dx] = tot // ((min(sh, y1) - y0) *
-                                               (min(sw, x1) - x0))
-        res = (dw, dh, bytes(out), int(round(g["l"] * f)),
-               int(round(g["t"] * f)))
-        self._scaled[key] = res
-        return res
+        f = size / float(EM)
+        return sum(self._adv(ch) * f for ch in text)
 
     def draw(self, cv, x, baseline, text, size, color):
-        cx = x
-        f = size / 64.0
-        r, g, b = color
+        f = size / float(EM)
+        cx = float(x)
         for ch in text:
-            gl = self.glyphs.get(ch)
-            if gl is None:
-                cx += int(30 * f)
-                continue
-            dw, dh, data, loff, toff = self._glyph(ch, size)
-            if dw and dh:
-                gx, gy = int(cx) + loff, int(baseline) + toff
-                for dy in range(dh):
-                    yy = gy + dy
-                    if yy < 0 or yy >= cv.h:
-                        continue
-                    row = dy * dw
-                    for dx in range(dw):
-                        a = data[row + dx]
-                        if a == 0:
+            rows = fontdata.GLYPHS.get(ch)
+            if rows is not None:
+                # Snap every cell edge to one shared integer grid per
+                # glyph, so neighbouring cells share exact edges: no
+                # 1 px gaps in diagonals, no doubled strokes, even at
+                # the 11-13 px caption sizes.
+                xs = [int(round(cx + i * f)) for i in range(10)]
+                ys = [int(round(baseline - k * f))
+                      for k in range(BASELINE_ROW + 4)]
+                for r, row in enumerate(rows):
+                    y0 = ys[BASELINE_ROW + 1 - r]
+                    y1 = ys[BASELINE_ROW - r]
+                    if y1 <= y0:
+                        y1 = y0 + 1
+                    cols = set()
+                    for c, p in enumerate(row):
+                        if p == '#':
+                            cols.add(c)
+                            if self.bold:
+                                cols.add(c + 1)
+                    run = None
+                    for c in sorted(cols) + [99]:
+                        if run is None:
+                            run = c
+                            prev = c
                             continue
-                        xx = gx + dx
-                        if xx < 0 or xx >= cv.w:
+                        if c == prev + 1:
+                            prev = c
                             continue
-                        o = (yy * cv.w + xx) * 3
-                        if a == 255:
-                            cv.px[o], cv.px[o + 1], cv.px[o + 2] = r, g, b
-                        else:
-                            cv.px[o] = (cv.px[o] * (255 - a) + r * a) // 255
-                            cv.px[o + 1] = (cv.px[o + 1] * (255 - a) + g * a) // 255
-                            cv.px[o + 2] = (cv.px[o + 2] * (255 - a) + b * a) // 255
-            cx += gl["a"] * f
+                        x0 = xs[run]
+                        x1 = xs[prev + 1]
+                        if x1 <= x0:
+                            x1 = x0 + 1
+                        cv.rect(x0, y0, x1 - x0, y1 - y0, color)
+                        run = c
+                        prev = c
+            cx += self._adv(ch) * f
         return cx
 
     def wrap(self, text, size, max_w):
@@ -245,9 +209,9 @@ class Font:
         return lines
 
 
-SERIF_B = Font("serif_b")
-SANS = Font("sans")
-SANS_B = Font("sans_b")
+SERIF_B = Font(bold=True)
+SANS = Font()
+SANS_B = Font(bold=True)
 
 
 def text(cv, x, baseline, s, font, size, color):
